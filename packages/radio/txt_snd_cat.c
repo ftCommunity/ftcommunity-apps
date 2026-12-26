@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <linux/types.h>
@@ -30,7 +31,13 @@
 #define SOUND_MSG_RX_DATA     0x55   // expecting data
 #define SOUND_MSG_RX_COMPLETE 0xAA   // padding of 441 byte data frame
 #define SOUND_MSG_ERR_SIZE    0xFE   // cannot happen due to firmware bug
-#define SOUND_MSG_ERR_FULL    0xFF   
+#define SOUND_MSG_ERR_FULL    0xFF
+
+// return value of send_chunk if the client reply could not be
+// validated. The command and the payload have nevertheless been
+// clocked out, so the client may or may not have accepted them and
+// the caller has to resynchronize before sending more data
+#define SEND_CHUNK_UNKNOWN   (-2)
 
 #ifdef DEBUG
 #define debug_putchar(a) putchar(a)
@@ -43,8 +50,8 @@ int spi_n(int fd, uint8_t *tx, uint8_t *rx, int len) {
   int ret;
 
   struct spi_ioc_transfer tr = {
-    .tx_buf = (__u32)tx,
-    .rx_buf = (__u32)rx,
+    .tx_buf = (__u64)(uintptr_t)tx,
+    .rx_buf = (__u64)(uintptr_t)rx,
     .len = len,
     .delay_usecs = SPI_DELAY,
     .speed_hz = SPI_SPEED,
@@ -76,7 +83,7 @@ int cmd_flush(int fd) {
 
   while((spi(fd,0) != SOUND_MSG_RX_CMD) && timeout)
     timeout--;
-    
+
   return timeout;
 }
 
@@ -110,33 +117,48 @@ int send_cmd(int fd, uint8_t cmd, uint8_t size) {
   return 0xff & rx[1];
 }
 
+// send a data chunk as a single SPI transfer. Command and payload
+// are clocked out in one atomic transfer since the SPI client loses
+// bytes when the SPI driver toggles chip select between the command
+// and the payload transfer.
+//
+// The client consumes command and payload regardless of what it
+// reports back, so an invalid reply must never abort the payload.
+// SEND_CHUNK_UNKNOWN is returned instead and the caller resyncs.
 int send_chunk(int fd, uint8_t *data, uint8_t len) {
-  int ret, buffers;
+  static uint8_t transaction_id = 0;
+  uint8_t frame[3 + 441], rx[3 + 441];
+  int plen = len ? len : 441;
+  int ret;
 
-  // send command
-  if((ret = send_cmd(fd, SOUND_CMD_DATA, len)) < 0) {
-    fprintf(stderr, "Error sending data command\n");
-    return ret;
-  }
+  frame[0] = SOUND_CMD_DATA;
+  frame[1] = transaction_id++;
+  frame[2] = len;
+  memcpy(frame + 3, data, plen);
 
-  // send_cmd returns the number of available buffers
-  buffers = ret;
-
-  // send payoad itself
-  if((ret = spi_n(fd, data, NULL, len?len:441)) < 0) {
+  if((ret = spi_n(fd, frame, rx, plen + 3)) < 0) {
     fprintf(stderr, "Error sending data\n");
     return ret;
   }
 
-  // return number of free buffers. It's actually one less than
-  // this since we just sent data and filled one more
-  return buffers;
+  // the client only needs the bus bytes to stay in sync, the reply
+  // is just informational for us
+  if((rx[0] != SOUND_MSG_RX_CMD) ||
+     (rx[1] > 10) ||
+     (rx[2] != frame[1])) {
+    fprintf(stderr, "SPI client reply out of sync "
+            "(state 0x%02x, buffers %d, id 0x%02x)\n", rx[0], rx[1], rx[2]);
+    return SEND_CHUNK_UNKNOWN;
+  }
+
+  // return number of free buffers at the time the command was sent
+  return 0xff & rx[1];
 }
 
 // read a given number of bytes
 int read_n(int fd, uint8_t *buffer, int len) {
   int cnt = 0;
-  
+
   while(len) {
     int ret = read(fd, buffer, len);
     // error? return it
@@ -144,7 +166,7 @@ int read_n(int fd, uint8_t *buffer, int len) {
       perror("input read()");
       return ret;
     }
-    
+
     // end of file? return what has been read so far
     if(ret == 0) return cnt;
 
@@ -159,8 +181,9 @@ int read_n(int fd, uint8_t *buffer, int len) {
 // wait for free buffers in SPI client
 int wait4buffers(int fd) {
   int ret;
-  
-  do {
+  int timeout = 250;    // 250 * 20ms = 5s
+
+  while(timeout--) {
     debug_putchar('-');
 
     // sleep 20ms
@@ -168,25 +191,41 @@ int wait4buffers(int fd) {
 
     // request number of free buffers
     if((ret = send_cmd(fd, SOUND_CMD_STATUS, 0)) < 0) {
-      fprintf(stderr, "Unable to read client status\n");
-      return ret;
+      // the reply may have been garbled or the client may still be
+      // waiting for payload bytes from an earlier transfer. Idle
+      // bytes fill up whatever the client is expecting and bring it
+      // back into command mode, then ask again
+      cmd_flush(fd);
+      ret = send_cmd(fd, SOUND_CMD_STATUS, 0);
+      if(ret < 0) {
+        fprintf(stderr, "Unable to read client status\n");
+        return ret;
+      }
     }
-  } while(ret == 1);
 
-  return ret;
+    // wait until at least two buffers are free so that sending a
+    // chunk never empties the client completely
+    if(ret > 1)
+      return ret;
+  }
+
+  fprintf(stderr, "Timeout waiting for free buffers\n");
+  return -1;
 }
-  
+
 int send_file(int spi_fd, int file_fd) {
   int ret;
 
   // flush spi device to make sure it accepts commands
-  if((ret = cmd_flush(spi_fd)) < 0) {
-    fprintf(stderr, "Unable to get SPI client into command mode\n");
-    return ret;
-  }
+  cmd_flush(spi_fd);
 
-  // reset the SPI client
-  if((ret = send_cmd(spi_fd, SOUND_CMD_RESET, 0)) < 0) {
+  // reset the SPI client. The reply may be garbled by the client
+  // while it is still preparing its status byte, but the command
+  // itself has been consumed. A repeated reset is harmless.
+  if((ret = send_cmd(spi_fd, SOUND_CMD_RESET, 0)) < 0)
+    ret = send_cmd(spi_fd, SOUND_CMD_RESET, 0);
+
+  if(ret < 0) {
     fprintf(stderr, "Unable to reset the SPI client\n");
     return ret;
   }
@@ -195,7 +234,7 @@ int send_file(int spi_fd, int file_fd) {
   // buffers in use. But it doesn't hurt to check ...
   if(!ret)
     wait4buffers(spi_fd);
-  
+
   // read and forward chunks of input data
   while(1) {
     int buffers;
@@ -205,10 +244,10 @@ int send_file(int spi_fd, int file_fd) {
     // for some odd reason, the 0x90 (SOUND_CMD_RESET) must not appear
     // in the data stream. Otherwise playback goes completely nuts
     int i;
-    for(i=0;i<size;i++) 
+    for(i=0;i<size;i++)
       if(buffer[i] == 0x90)
 	buffer[i] = 0x91;
-    
+
     debug_putchar('.');
     if(size == 441)
       ret = send_chunk(spi_fd, buffer, 0);
@@ -221,7 +260,9 @@ int send_file(int spi_fd, int file_fd) {
 	if((ret = send_chunk(spi_fd, buffer, 255)) < 0)
 	  return ret;
 	// we may have to wait for more buffers
-	if(ret == 1) ret = wait4buffers(spi_fd);
+	if(ret < 2)
+	  if((ret = wait4buffers(spi_fd)) < 0)
+	    return ret;
 	// send rest
 	ret = send_chunk(spi_fd, buffer+255, size-255);
       } else
@@ -233,22 +274,27 @@ int send_file(int spi_fd, int file_fd) {
     fflush(stdout);
 #endif
 
-    // bail out on error
-    if(ret < 0)
+    // SPI transfer itself failed
+    if(ret < 0 && ret != SEND_CHUNK_UNKNOWN)
       return ret;
-    
+
+    // the client reply was garbled and we don't know the number of
+    // free buffers. Resynchronize and relearn it instead of giving
+    // up - the audio may glitch, but playback continues
+    if(ret == SEND_CHUNK_UNKNOWN) {
+      if((ret = wait4buffers(spi_fd)) < 0)
+	return ret;
+    }
+
     // send_chunk returned the number of buffers _before_ the chunk
     // was sent
     buffers = ret;
 
-    // this should never happen since we should have been waiting for
-    // a free buffer before
-    if(buffers == 0)
-      debug_putchar('X');
-
-    // only one buffer was left before last chunk was sent?
-    if(buffers == 1)
-      buffers = wait4buffers(spi_fd);
+    // only one (or no) buffer was left before the chunk was sent?
+    // make sure the next chunk finds the client able to accept it
+    if(buffers <= 1)
+      if((buffers = wait4buffers(spi_fd)) < 0)
+	return buffers;
   }
 
   return 0;
@@ -266,7 +312,7 @@ int main(int argc, char *argv[]) {
     perror("can't open device");
     exit(-1);
   }
-    
+
   /*
    * spi mode
    */
@@ -275,13 +321,13 @@ int main(int argc, char *argv[]) {
     close(fd);
     exit(-1);
   }
-    
+
   if((ret = ioctl(fd, SPI_IOC_RD_MODE, &mode)) < 0) {
     perror("can't get spi mode");
     close(fd);
     exit(-1);
   }
-  
+
   /*
    * bits per word
    */
@@ -315,16 +361,16 @@ int main(int argc, char *argv[]) {
     close(fd);
     exit(-1);
   }
-  
-#ifdef DEBUG  
+
+#ifdef DEBUG
   printf("spi mode: %d\n", mode);
   printf("bits per word: %d\n", bits);
   printf("max speed: %d Hz\n", speed);
 #endif
-  
-  send_file(fd, 0);
+
+  ret = send_file(fd, 0);
 
   close(fd);
-  
+
   return ret;
 }

@@ -197,3 +197,17 @@ version: 1.8.0
 firmware: >=0.9.4
 desc_de: Einsteiger-IDE für einfache Modelle
 desc_fr: IDE d'entrée de gamme pour les modèles simples
+
+[update]
+name: Update
+category: System
+author: ft:community
+icon: icon.png
+desc: Check for and install firmware updates
+exec: update.py
+managed: launcher-plugin
+uuid: d2a4b6e8-1c3d-4e5f-9a0b-7c8d9e0f1a2b
+version: 1.0
+firmware: >=1.0.0
+name_de: Update
+desc_de: Firmware-Updates suchen und installieren

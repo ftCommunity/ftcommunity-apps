@@ -197,3 +197,17 @@ version: 1.8.0
 firmware: >=0.9.4
 desc_de: Einsteiger-IDE für einfache Modelle
 desc_fr: IDE d'entrée de gamme pour les modèles simples
+
+[browser]
+name: Browser
+category: Internet
+author: Manuel Neumann
+icon: icon.png
+desc: Lightweight touch web & reader browser for TXT
+exec: browser.py
+managed: yes
+uuid: e4a92c15-7b3d-4e8a-9f12-6c3d5e8a1b42
+version: 1.0
+firmware: >=1.0.0
+name_de: Browser
+desc_de: Leichtgewichtiger Touch-Webbrowser für den TXT

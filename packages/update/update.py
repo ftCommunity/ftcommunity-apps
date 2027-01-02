@@ -5,6 +5,7 @@
 import configparser
 import html
 from html.parser import HTMLParser
+import json
 import os
 import re
 import shutil
@@ -79,18 +80,27 @@ DEFAULT_SOURCE = "ftCommunity/ftcommunity-TXT"
 USER_AGENT = "ftcommunity-TXT-updater/1.2"
 CONFIG_FILE = os.path.expanduser("~/.system-update.ini")
 CACHE_DIR = os.path.expanduser("~/.system-update-cache")
+SYSTEM_UPDATE_2_BIN = "/sbin/system-update-2.py"
 SYSTEM_UPDATE_BIN = "/sbin/system-update"
 CHUNK_SIZE = 65536
 
 
+def resolve_modern_updater():
+    """Return path to the Python updater supporting --progress/--file/--restore, or None."""
+    for candidate in (SYSTEM_UPDATE_2_BIN, "/usr/sbin/system-update-2.py", SYSTEM_UPDATE_BIN):
+        try:
+            with open(candidate, "r", encoding="utf-8", errors="ignore") as f:
+                head = f.read(16384)
+            if "--progress" in head:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
 def supports_modern_updater():
-    """Return True if /sbin/system-update supports --progress/--file/--restore."""
-    try:
-        with open(SYSTEM_UPDATE_BIN, "r", encoding="utf-8", errors="ignore") as f:
-            head = f.read(16384)
-        return "--progress" in head
-    except OSError:
-        return False
+    """Return True if a modern Python updater (--progress/--file/--restore) is installed."""
+    return resolve_modern_updater() is not None
 
 
 def read_current_version():
@@ -533,17 +543,17 @@ class InstallWorker(QThread):
 
     def run(self):
         try:
-            modern = supports_modern_updater()
+            modern_bin = resolve_modern_updater()
             if self.mode == "restore":
-                if not modern:
+                if not modern_bin:
                     raise RuntimeError("Restore requires a newer firmware version")
                 self.critical_changed.emit(True)
                 self.step_changed.emit("restore")
-                self._run_privileged_updater(["sudo", "-n", SYSTEM_UPDATE_BIN, "--progress", "--restore"])
+                self._run_privileged_updater(["sudo", "-n", modern_bin, "--progress", "--restore"])
                 self.finished_result.emit(True, False, "")
                 return
 
-            if not modern:
+            if not modern_bin:
                 target_ver = (self.release.get("version") or self.release.get("tag") or "").lstrip("vV")
                 if not target_ver:
                     raise RuntimeError("Missing target version for legacy system-update")
@@ -565,7 +575,7 @@ class InstallWorker(QThread):
             cmd = [
                 "sudo",
                 "-n",
-                SYSTEM_UPDATE_BIN,
+                modern_bin,
                 "--progress",
                 "--force",
                 "--file",
@@ -626,10 +636,15 @@ class SourceDialog(TouchDialog):
 
         btn_official = QPushButton(QCoreApplication.translate("Source", "Use official repo"))
         btn_official.setObjectName("smallerlabel")
-        btn_official.clicked.connect(lambda: self.edit.setText(DEFAULT_SOURCE))
+        btn_official.clicked.connect(self._use_official)
         vbox.addWidget(btn_official)
 
         self.centralWidget.setLayout(vbox)
+
+    def _use_official(self):
+        self.edit.setText(DEFAULT_SOURCE)
+        self.source_saved.emit(DEFAULT_SOURCE)
+        super().close()
 
     def close(self):
         super().close()
